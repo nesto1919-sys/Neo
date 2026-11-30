@@ -170,6 +170,9 @@
         <button type="button" onclick="protectedAction(() => document.getElementById('import-json-input').click())" class="px-3 py-2 rounded-xl bg-nr-elevated hover:bg-slate-800 border border-nr-border text-xs font-medium text-slate-200 flex items-center gap-1.5 transition" title="Restaurar copia de seguridad (Requiere contraseña)">
           <span>🔒⬆ Restaurar</span>
         </button>
+        <button type="button" onclick="protectedAction(restoreLatestSafetyBackup)" class="px-3 py-2 rounded-xl bg-nr-elevated hover:bg-slate-800 border border-nr-border text-xs font-medium text-slate-200 flex items-center gap-1.5 transition" title="Volver al estado anterior guardado automáticamente (antes de pasar a nómina o de recibir datos de Firebase)">
+          <span>🔒↩ Copia auto</span>
+        </button>
         <input type="file" id="import-json-input" accept=".json" class="hidden" onchange="importBackupJSON(event)" />
       </div>
     </div>
@@ -1399,6 +1402,58 @@
       }
     }
 
+    // ---------- COPIAS DE SEGURIDAD AUTOMÁTICAS (solo en este dispositivo) ----------
+    const SAFETY_BACKUP_KEY = 'neo_restore_safety_backups_v1';
+    let lastLocalSaveAt = 0;
+
+    function createSafetyBackup(reason) {
+      try {
+        const payload = JSON.stringify(state);
+        let list = [];
+        try { list = JSON.parse(localStorage.getItem(SAFETY_BACKUP_KEY) || '[]') || []; } catch (e) { list = []; }
+        if (list[0] && list[0].payload === payload) return; // ya existe una copia idéntica
+        list.unshift({ at: new Date().toISOString(), reason: reason || 'copia automática', payload });
+        list = list.slice(0, 3);
+        try {
+          localStorage.setItem(SAFETY_BACKUP_KEY, JSON.stringify(list));
+        } catch (quotaErr) {
+          // Sin espacio: conserva solo la copia más reciente
+          try { localStorage.setItem(SAFETY_BACKUP_KEY, JSON.stringify(list.slice(0, 1))); } catch (e2) { /* se ignora */ }
+        }
+      } catch (e) {
+        console.warn('No se pudo crear la copia de seguridad automática:', e);
+      }
+    }
+
+    function restoreLatestSafetyBackup() {
+      let list = [];
+      try { list = JSON.parse(localStorage.getItem(SAFETY_BACKUP_KEY) || '[]') || []; } catch (e) { list = []; }
+      const currentPayload = JSON.stringify(state);
+      const target = list.find(b => b && b.payload && b.payload !== currentPayload);
+      if (!target) {
+        showToast('No hay una copia automática distinta al estado actual', 'error');
+        return;
+      }
+      const when = new Date(target.at).toLocaleString('es-ES');
+      openConfirmModal(
+        'Restaurar copia automática',
+        `Se volverá al estado guardado el ${when} (${target.reason}). El estado actual también se guardará como copia por si necesitas volver.`,
+        () => {
+          try {
+            const parsed = JSON.parse(target.payload);
+            createSafetyBackup('antes de restaurar copia automática');
+            state = { schedules: [], schedDailyNotes: {}, ...parsed };
+            saveState();
+            refreshAllViews();
+            showToast('↩ Copia automática restaurada');
+          } catch (err) {
+            console.error(err);
+            showToast('No se pudo restaurar la copia', 'error');
+          }
+        }
+      );
+    }
+
     async function pushStateToFirestore() {
       if (isApplyingRemoteUpdate) return;
       const payloadStr = JSON.stringify(state);
@@ -1451,6 +1506,7 @@
           if (snapshot.exists() && snapshot.val() && snapshot.val().payload) {
             const remoteState = JSON.parse(snapshot.val().payload);
             if (remoteState && Array.isArray(remoteState.workers) && Array.isArray(remoteState.companies) && Array.isArray(remoteState.jobs)) {
+              createSafetyBackup('antes de aplicar datos de Firebase');
               isApplyingRemoteUpdate = true;
               state = { schedules: [], schedDailyNotes: {}, ...remoteState };
               normalizeMultiWorkerEntries();
@@ -1471,9 +1527,10 @@
             if (!snap.exists() || !snap.val() || !snap.val().payload) return;
             const incomingStr = snap.val().payload;
             const currentStr = JSON.stringify(state);
-            if (incomingStr !== currentStr) {
+            if (incomingStr !== currentStr && (Date.now() - lastLocalSaveAt) > 4000) {
               try {
                 const parsed = JSON.parse(incomingStr);
+                createSafetyBackup('antes de aplicar datos de Firebase');
                 isApplyingRemoteUpdate = true;
                 state = { schedules: [], schedDailyNotes: {}, ...parsed };
                 normalizeMultiWorkerEntries();
@@ -1502,6 +1559,7 @@
           if (snap.exists() && snap.data().payload) {
             const remoteState = JSON.parse(snap.data().payload);
             if (remoteState && Array.isArray(remoteState.workers) && Array.isArray(remoteState.companies) && Array.isArray(remoteState.jobs)) {
+              createSafetyBackup('antes de aplicar datos de Firebase');
               isApplyingRemoteUpdate = true;
               state = { schedules: [], schedDailyNotes: {}, ...remoteState };
               normalizeMultiWorkerEntries();
@@ -1522,9 +1580,10 @@
             if (!docSnap.exists() || !docSnap.data().payload) return;
             const incomingStr = docSnap.data().payload;
             const currentStr = JSON.stringify(state);
-            if (incomingStr !== currentStr) {
+            if (incomingStr !== currentStr && (Date.now() - lastLocalSaveAt) > 4000) {
               try {
                 const parsed = JSON.parse(incomingStr);
+                createSafetyBackup('antes de aplicar datos de Firebase');
                 isApplyingRemoteUpdate = true;
                 state = { schedules: [], schedDailyNotes: {}, ...parsed };
                 normalizeMultiWorkerEntries();
@@ -1580,6 +1639,7 @@
           statusEl.textContent = `Guardado ${now}`;
         }
         if (!isApplyingRemoteUpdate) {
+          lastLocalSaveAt = Date.now();
           clearTimeout(cloudSyncDebounceTimer);
           cloudSyncDebounceTimer = setTimeout(() => {
             pushStateToFirestore();
@@ -3398,6 +3458,7 @@
     }
 
     function transferSingleScheduleToJob(schedId) {
+      createSafetyBackup('antes de pasar a nómina');
       const sched = (state.schedules || []).find(s => s.id === schedId);
       if (!sched) return;
       const newJob = buildJobFromSchedule(sched);
@@ -3413,6 +3474,7 @@
     }
 
     function saveScheduleAndTransferNow() {
+      createSafetyBackup('antes de pasar a nómina');
       const data = collectScheduleFormData();
       const existingIdx = (state.schedules || []).findIndex(s => s.id === data.id);
       if (existingIdx >= 0) {
@@ -3443,6 +3505,7 @@
     }
 
     function transferAllDaySchedulesToJobs() {
+      createSafetyBackup('antes de pasar a nómina');
       const items = (state.schedules || []).filter(s => s.date === schedSelectedDateStr && !s.transferredJobId);
       if (items.length === 0) {
         showToast('No hay turnos pendientes de transferir en este día');
