@@ -1617,6 +1617,16 @@
         if (!Array.isArray(job.specialTasks)) job.specialTasks = [];
       });
 
+      // Trabajos existentes antes del lunch automático: se conservan tal cual (modo manual)
+      if (!state._payrollLunchAutoMigrated) {
+        state.jobs.forEach(job => {
+          (job.assignments || []).forEach(asg => {
+            if (!asg.lunchMode) asg.lunchMode = 'manual';
+          });
+        });
+        state._payrollLunchAutoMigrated = true;
+      }
+
       if (!Array.isArray(state.schedules)) state.schedules = [];
       state.schedules.forEach((sched, sIdx) => {
         if (!Array.isArray(sched.assignedWorkers)) sched.assignedWorkers = [];
@@ -1780,12 +1790,22 @@
       return [];
     }
 
+    // Lunch automático: si el turno pasa de 6 horas se descuentan 30 min al rate base
+    const LUNCH_AUTO_THRESHOLD_HOURS = 6;
+    const LUNCH_AUTO_HOURS = 0.5;
+
+    // Rate base del trabajador en este trabajo. El rate flat predomina sobre todo (empresa y labores).
+    function getAssignmentBaseRate(asg, worker, companyId) {
+      const isFlat = Boolean(worker && worker.hasFlatRate);
+      return isFlat
+        ? (Number(worker.flatRate) || 0)
+        : (Number(asg.baseHourlyRate) || getWorkerDefaultRateForCompany(worker, companyId));
+    }
+
     function calculateAssignmentBreakdown(asg, worker, companyId, specialTasks = [], allAssignments = []) {
       const totalHours = Math.max(0, Number(asg.totalShiftHours) || 0);
       const isFlat = Boolean(worker && worker.hasFlatRate);
-      const baseRate = isFlat
-        ? (Number(worker.flatRate) || 0)
-        : (Number(asg.baseHourlyRate) || getWorkerDefaultRateForCompany(worker, companyId));
+      const baseRate = getAssignmentBaseRate(asg, worker, companyId);
 
       const workerSpecials = getMatchingSpecialTasksForAssignment(asg, allAssignments, specialTasks)
         .filter(st => (Number(st.hours) || 0) > 0);
@@ -1818,14 +1838,22 @@
       }
 
       const grossLaborPay = lines.reduce((acc, l) => acc + l.subtotal, 0);
-      const lunchAmount = Math.max(0, Number(asg.lunchDeduction) || 0);
+      // Lunch: automático (0.5 h × rate base si el turno > 6 h) salvo que se haya editado a mano.
+      // Los trabajos anteriores a esta función quedan en modo manual y conservan su valor.
+      const lunchIsManual = asg.lunchMode === 'manual';
+      const autoLunchAmount = totalHours > LUNCH_AUTO_THRESHOLD_HOURS
+        ? Math.round(LUNCH_AUTO_HOURS * baseRate * 100) / 100
+        : 0;
+      const lunchAmount = lunchIsManual
+        ? Math.max(0, Number(asg.lunchDeduction) || 0)
+        : autoLunchAmount;
       const hasLunch = lunchAmount > 0;
       const lunchHoursEquiv = baseRate > 0 ? (lunchAmount / baseRate) : 0;
       const netHours = Math.max(0, Math.round((totalHours - lunchHoursEquiv) * 100) / 100);
       const netLaborPay = Math.max(0, Math.round((grossLaborPay - lunchAmount) * 100) / 100);
 
       const travelHours = Math.max(0, Number(asg.travelHours) || 0);
-      const travelRate = isFlat ? baseRate : (Number(worker?.baseRate) || baseRate);
+      const travelRate = baseRate; // el travel se paga al rate base (flat si aplica)
       const travelPay = Math.round(travelHours * travelRate * 100) / 100;
       const carPay = asg.isDriver ? Math.max(0, Number(asg.carPay) || 0) : 0;
       const otherPay = Math.max(0, Number(asg.otherPay) || 0);
@@ -1839,6 +1867,8 @@
         lines,
         grossLaborPay,
         lunchAmount,
+        lunchIsManual,
+        autoLunchAmount,
         hasLunch,
         netLaborPay,
         travelHours,
@@ -2298,6 +2328,7 @@
         }
       });
       renderModalJobWorkers();
+      renderModalSpecialTasks();
       updateJobLivePreview();
     }
 
@@ -2318,6 +2349,7 @@
         totalShiftHours: existingCount > 0 ? 4 : jobHrs,
         baseHourlyRate: getWorkerDefaultRateForCompany(wrk, compId),
         lunchDeduction: 0,
+        lunchMode: 'auto',
         isDriver: false,
         carPay: 0,
         travelHours: 0,
@@ -2352,9 +2384,44 @@
       if (field === 'isDriver') {
         item.isDriver = Boolean(value);
         if (!item.isDriver) item.carPay = 0;
+      } else if (field === 'lunchDeduction') {
+        item.lunchDeduction = Math.max(0, Number(value) || 0);
+        item.lunchMode = 'manual';
       } else {
         item[field] = Math.max(0, Number(value) || 0);
       }
+      refreshJobLunchControl(index);
+      updateJobLivePreview();
+    }
+
+    // Actualiza el campo y la nota del lunch (sin volver a dibujar todo el formulario)
+    function refreshJobLunchControl(index) {
+      const asg = modalJobWorkers[index];
+      if (!asg) return;
+      const compId = document.getElementById('job-company')?.value;
+      const wrk = state.workers.find(w => w.id === asg.workerId);
+      const b = calculateAssignmentBreakdown(asg, wrk, compId, modalSpecialTasks, modalJobWorkers);
+      const input = document.getElementById(`asg-lunch-${index}`);
+      const hint = document.getElementById(`asg-lunch-hint-${index}`);
+      if (input && !b.lunchIsManual) input.value = b.lunchAmount;
+      if (hint) hint.innerHTML = getJobLunchHintHtml(index, b);
+    }
+
+    function getJobLunchHintHtml(index, b) {
+      if (b.lunchIsManual) {
+        return `<button type="button" onclick="resetJobWorkerLunchAuto(${index})" class="text-[10px] font-bold text-sky-300 hover:text-sky-200">↺ Volver a Auto</button>`;
+      }
+      return b.totalHours > LUNCH_AUTO_THRESHOLD_HOURS
+        ? `Auto: ${LUNCH_AUTO_HOURS} h × ${formatMoney(b.baseRate)}`
+        : `Auto: sin lunch (${LUNCH_AUTO_THRESHOLD_HOURS} h o menos)`;
+    }
+
+    function resetJobWorkerLunchAuto(index) {
+      const asg = modalJobWorkers[index];
+      if (!asg) return;
+      asg.lunchMode = 'auto';
+      asg.lunchDeduction = 0;
+      refreshJobLunchControl(index);
       updateJobLivePreview();
     }
 
@@ -2377,6 +2444,8 @@
           .filter(x => x.m.workerId === asg.workerId);
         const occurrenceNum = sameWorkerIndices.findIndex(x => x.i === idx) + 1;
         const totalOccurrences = sameWorkerIndices.length;
+        const rowB = calculateAssignmentBreakdown(asg, wrk, compId, modalSpecialTasks, modalJobWorkers);
+        const lunchShown = rowB.lunchIsManual ? (Number(asg.lunchDeduction) || 0) : rowB.lunchAmount;
 
         return `
           <div class="bg-nr-card border ${totalOccurrences > 1 ? 'border-purple-500/50' : 'border-nr-border'} rounded-xl p-3 space-y-2.5">
@@ -2399,22 +2468,23 @@
               </div>
               <div>
                 <label class="block text-[10px] text-rose-300 mb-0.5">Lunch ($)</label>
-                <input type="number" step="0.01" min="0" value="${Number(asg.lunchDeduction) || 0}" oninput="updateJobWorkerField(${idx}, 'lunchDeduction', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
+                <input type="number" id="asg-lunch-${idx}" step="0.01" min="0" value="${lunchShown}" oninput="updateJobWorkerField(${idx}, 'lunchDeduction', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
+                <div id="asg-lunch-hint-${idx}" class="text-[10px] text-slate-400 mt-0.5">${getJobLunchHintHtml(idx, rowB)}</div>
               </div>
               <div>
                 <label class="block text-[10px] text-amber-300 mb-0.5">Travel (hrs)</label>
-                <input type="number" step="0.25" min="0" value="${Number(asg.travelHours) || 0}" oninput="updateJobWorkerField(${idx}, 'travelHours', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
+                <input type="number" step="0.25" min="0" value="${Number(asg.travelHours) > 0 ? Number(asg.travelHours) : ''}" placeholder="0" oninput="updateJobWorkerField(${idx}, 'travelHours', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
               </div>
               <div>
                 <label class="block text-[10px] text-cyan-300 mb-0.5">Auto ($)</label>
                 <div class="flex items-center gap-1">
                   <input type="checkbox" ${asg.isDriver ? 'checked' : ''} onchange="updateJobWorkerField(${idx}, 'isDriver', this.checked)" class="accent-cyan-400" title="Driver / Auto" />
-                  <input type="number" step="0.01" min="0" value="${Number(asg.carPay) || 0}" oninput="updateJobWorkerField(${idx}, 'carPay', this.value)" class="w-full px-2 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
+                  <input type="number" step="0.01" min="0" value="${Number(asg.carPay) > 0 ? Number(asg.carPay) : ''}" placeholder="0" oninput="updateJobWorkerField(${idx}, 'carPay', this.value)" class="w-full px-2 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
                 </div>
               </div>
               <div>
                 <label class="block text-[10px] text-emerald-300 mb-0.5">Otro ($)</label>
-                <input type="number" step="0.01" min="0" value="${Number(asg.otherPay) || 0}" oninput="updateJobWorkerField(${idx}, 'otherPay', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
+                <input type="number" step="0.01" min="0" value="${Number(asg.otherPay) > 0 ? Number(asg.otherPay) : ''}" placeholder="0" oninput="updateJobWorkerField(${idx}, 'otherPay', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
               </div>
             </div>
           </div>
@@ -2422,16 +2492,32 @@
       }).join('');
     }
 
+    // Labores definidas para la empresa seleccionada (Empresas > labores y rate)
+    function getModalCompanyLabors() {
+      const compId = document.getElementById('job-company')?.value;
+      const comp = state.companies.find(c => c.id === compId);
+      return (comp && Array.isArray(comp.tasks)) ? comp.tasks.filter(t => t && String(t.name || '').trim()) : [];
+    }
+
+    function findModalCompanyLaborByName(name) {
+      const n = String(name || '').trim().toLowerCase();
+      if (!n) return null;
+      return getModalCompanyLabors().find(t => String(t.name).trim().toLowerCase() === n) || null;
+    }
+
     function addJobSpecialTaskRow() {
       const firstEntry = modalJobWorkers[0];
       const defaultWorkerId = firstEntry ? firstEntry.workerId : (state.workers[0]?.id || '');
       const defaultAssignmentKey = firstEntry ? firstEntry.assignmentKey : '';
+      // Si la empresa tiene más de una labor, sugiere la primera labor distinta a la regular
+      const labors = getModalCompanyLabors();
+      const suggested = labors.length > 1 ? labors[1] : null;
       modalSpecialTasks.push({
         assignmentKey: defaultAssignmentKey,
         workerId: defaultWorkerId,
-        taskName: 'Labor Especial',
+        taskName: suggested ? suggested.name : 'Labor Especial',
         hours: 2,
-        rate: 25
+        rate: suggested ? (Number(suggested.rate) || 25) : 25
       });
       renderModalSpecialTasks();
       updateJobLivePreview();
@@ -2455,7 +2541,57 @@
       } else {
         st[field] = Math.max(0, Number(val) || 0);
       }
+      refreshJobSpecialTaskHint(idx);
       updateJobLivePreview();
+    }
+
+    // Al elegir/escribir una labor de la empresa, se carga su rate (sigue siendo editable)
+    function applyCompanyLaborToSpecialTask(idx, name) {
+      const st = modalSpecialTasks[idx];
+      if (!st) return;
+      const labor = findModalCompanyLaborByName(name);
+      if (labor) {
+        st.taskName = labor.name;
+        st.rate = Number(labor.rate) || 0;
+        const rateInput = document.getElementById(`st-rate-${idx}`);
+        const nameInput = document.getElementById(`st-name-${idx}`);
+        if (rateInput) rateInput.value = st.rate;
+        if (nameInput) nameInput.value = st.taskName;
+      }
+      refreshJobSpecialTaskHint(idx);
+      updateJobLivePreview();
+    }
+
+    function resetJobSpecialTaskRate(idx) {
+      const st = modalSpecialTasks[idx];
+      const labor = st ? findModalCompanyLaborByName(st.taskName) : null;
+      if (!st || !labor) return;
+      st.rate = Number(labor.rate) || 0;
+      const rateInput = document.getElementById(`st-rate-${idx}`);
+      if (rateInput) rateInput.value = st.rate;
+      refreshJobSpecialTaskHint(idx);
+      updateJobLivePreview();
+    }
+
+    function getJobSpecialTaskHintHtml(idx) {
+      const st = modalSpecialTasks[idx];
+      if (!st) return '';
+      const wrk = state.workers.find(w => w.id === st.workerId);
+      if (wrk && wrk.hasFlatRate) {
+        return `<span class="text-purple-300">Rate flat ${formatMoney(wrk.flatRate)}/h: el flat predomina</span>`;
+      }
+      const labor = findModalCompanyLaborByName(st.taskName);
+      if (!labor) return '';
+      const companyRate = Number(labor.rate) || 0;
+      if (Math.abs(companyRate - (Number(st.rate) || 0)) < 0.005) {
+        return `<span class="text-slate-400">Rate de la empresa</span>`;
+      }
+      return `<button type="button" onclick="resetJobSpecialTaskRate(${idx})" class="font-bold text-sky-300 hover:text-sky-200">↺ Empresa ${formatMoney(companyRate)}/h</button>`;
+    }
+
+    function refreshJobSpecialTaskHint(idx) {
+      const hint = document.getElementById(`st-hint-${idx}`);
+      if (hint) hint.innerHTML = getJobSpecialTaskHintHtml(idx);
     }
 
     function renderModalSpecialTasks() {
@@ -2477,22 +2613,29 @@
           }).join('')
         : state.workers.map(w => `<option value="::${escapeHtml(w.id)}">${escapeHtml(w.name)}</option>`).join('');
 
-      container.innerHTML = modalSpecialTasks.map((st, idx) => {
+      const laborOptions = getModalCompanyLabors()
+        .map(t => `<option value="${escapeHtml(t.name)}">${escapeHtml(t.name)} · ${formatMoney(Number(t.rate) || 0)}/h</option>`)
+        .join('');
+
+      container.innerHTML = `<datalist id="job-labor-options">${laborOptions}</datalist>` + modalSpecialTasks.map((st, idx) => {
+        const stWrk = state.workers.find(w => w.id === st.workerId);
+        const stFlat = Boolean(stWrk && stWrk.hasFlatRate);
         return `
-          <div class="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-nr-card border border-nr-border rounded-xl p-2.5 text-xs">
-            <div class="sm:col-span-4">
-              <select onchange="updateJobSpecialTaskField(${idx}, 'entrySelect', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white">
+          <div class="grid grid-cols-1 sm:grid-cols-12 gap-2 items-start bg-nr-card border border-nr-border rounded-xl p-2.5 text-xs">
+            <div class="sm:col-span-3">
+              <select onchange="updateJobSpecialTaskField(${idx}, 'entrySelect', this.value); renderModalSpecialTasks();" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white">
                 ${entryOptions}
               </select>
             </div>
             <div class="sm:col-span-3">
-              <input type="text" value="${escapeHtml(st.taskName || '')}" placeholder="Labor (ej. Blasting)" oninput="updateJobSpecialTaskField(${idx}, 'taskName', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
+              <input type="text" id="st-name-${idx}" list="job-labor-options" value="${escapeHtml(st.taskName || '')}" placeholder="Labor (elige o escribe)" oninput="updateJobSpecialTaskField(${idx}, 'taskName', this.value)" onchange="applyCompanyLaborToSpecialTask(${idx}, this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
             </div>
             <div class="sm:col-span-2">
               <input type="number" step="0.25" min="0" value="${Number(st.hours) || 0}" placeholder="Horas" oninput="updateJobSpecialTaskField(${idx}, 'hours', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
             </div>
-            <div class="sm:col-span-2">
-              <input type="number" step="0.01" min="0" value="${Number(st.rate) || 0}" placeholder="Rate $/h" oninput="updateJobSpecialTaskField(${idx}, 'rate', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white" />
+            <div class="sm:col-span-3">
+              <input type="number" id="st-rate-${idx}" step="0.01" min="0" value="${Number(st.rate) || 0}" ${stFlat ? 'disabled' : ''} placeholder="Rate $/h" oninput="updateJobSpecialTaskField(${idx}, 'rate', this.value)" class="w-full px-2.5 py-1.5 rounded-lg bg-nr-elevated border border-nr-border text-white ${stFlat ? 'opacity-60' : ''}" />
+              <div id="st-hint-${idx}" class="text-[10px] mt-0.5">${getJobSpecialTaskHintHtml(idx)}</div>
             </div>
             <div class="sm:col-span-1 text-right">
               <button type="button" onclick="removeJobSpecialTaskRow(${idx})" class="text-red-400 hover:text-red-300 font-bold">✕</button>
