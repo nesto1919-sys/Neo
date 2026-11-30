@@ -1573,6 +1573,7 @@
       try {
         normalizeMultiWorkerEntries();
         localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        persistLastViewedDays();
         const statusEl = document.getElementById('autosave-status-text');
         if (statusEl) {
           const now = new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
@@ -1938,6 +1939,7 @@
 
     function selectCalendarDay(dateStr) {
       selectedDateStr = dateStr;
+      persistLastViewedDays();
       renderCalendar();
       renderDayJobsPanel();
     }
@@ -2585,6 +2587,7 @@
     function onSchedDateChange(dateStr) {
       if (!dateStr) return;
       schedSelectedDateStr = dateStr;
+      persistLastViewedDays();
       const dt = parseISODate(dateStr);
       schedCalendarYear = dt.getFullYear();
       schedCalendarMonth = dt.getMonth();
@@ -2654,6 +2657,7 @@
 
     function selectSchedCalendarDay(dateStr) {
       schedSelectedDateStr = dateStr;
+      persistLastViewedDays();
       const inp = document.getElementById('sched-filter-date');
       if (inp) inp.value = dateStr;
       renderSchedulesView();
@@ -2766,6 +2770,8 @@
                   <span class="px-2 py-0.5 rounded-md bg-nr-card border border-nr-border text-[10px] font-extrabold text-slate-300">#${posInShift + 1}</span>
                   <span class="px-2 py-0.5 rounded-md text-[10px] font-extrabold text-white" style="background:${compColor}">${escapeHtml(compName)}</span>
                   ${transferredBadge}
+                  ${(() => { const ci = getContinuationInfo(s); return ci && ci.exists ? `<button type="button" onclick="selectSchedCalendarDay('${ci.date}')" class="px-2 py-0.5 rounded-md bg-sky-500/20 border border-sky-500/40 text-sky-300 text-[10px] font-bold hover:bg-sky-500/30" title="Ir al día siguiente">➡ Continúa el ${escapeHtml(ci.date)} · Ver</button>` : ''; })()}
+                  ${s.continuedFromId ? `<span class="px-2 py-0.5 rounded-md bg-cyan-500/20 border border-cyan-500/40 text-cyan-300 text-[10px] font-bold">↪ Continuación</span>` : ''}
                   <span class="text-[11px] text-slate-400 font-semibold">${escapeHtml(s.startTime || '08:00')} - ${escapeHtml(s.endTime || '16:00')} (${Number(s.totalHours) || 0}h)</span>
                 </div>
                 <h4 class="text-sm font-extrabold text-white mt-1">${escapeHtml(s.address || 'Sin dirección')}</h4>
@@ -2776,6 +2782,7 @@
                   <button type="button" onclick="moveScheduleOrder('${s.id}', -1)" ${canMoveUp ? '' : 'disabled'} class="px-2 py-1 text-[11px] font-extrabold transition ${canMoveUp ? 'text-white hover:bg-nr-blue/30' : 'text-slate-600 cursor-not-allowed'}" title="Subir posición">⬆</button>
                   <button type="button" onclick="moveScheduleOrder('${s.id}', 1)" ${canMoveDown ? '' : 'disabled'} class="px-2 py-1 text-[11px] font-extrabold border-l border-nr-border transition ${canMoveDown ? 'text-white hover:bg-nr-blue/30' : 'text-slate-600 cursor-not-allowed'}" title="Bajar posición">⬇</button>
                 </div>
+                ${(() => { const ci = getContinuationInfo(s); const st = String(s.status || '').toUpperCase(); return (st !== 'CANCELLED' && !(ci && ci.exists)) ? `<button type="button" onclick="markScheduleContinuesTomorrow('${s.id}')" class="px-2.5 py-1 rounded-lg bg-sky-600/20 hover:bg-sky-600/30 border border-sky-500/40 text-[11px] font-bold text-sky-300" title="Crear este mismo trabajo mañana automáticamente">➡ Continúa mañana</button>` : ''; })()}
                 <button type="button" onclick="openCopyScheduleModal('${s.id}')" class="px-2.5 py-1 rounded-lg bg-nr-card hover:bg-amber-950/60 border border-amber-500/40 text-[11px] font-bold text-amber-300" title="Copiar este trabajo/horario a otra fecha o mismo día">📋 Copiar</button>
                 <button type="button" onclick="protectedAction(() => transferSingleScheduleToJob('${s.id}'))" class="px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-[11px] font-bold text-emerald-300">⚡ A Nómina</button>
                 <button type="button" onclick="openScheduleModal('${s.id}')" class="px-2.5 py-1 rounded-lg bg-nr-card hover:bg-slate-800 border border-nr-border text-[11px] font-bold text-nr-blueBright">Editar</button>
@@ -2949,23 +2956,64 @@
       if (inp) inp.value = hrs;
     }
 
+    // Trabajadores que ya están asignados a OTRO trabajo en la misma fecha (no cancelado)
+    function getWorkerBusyMapForDate(dateStr, excludeSchedId) {
+      const busy = {};
+      (state.schedules || []).forEach(s => {
+        if (!s || s.date !== dateStr) return;
+        if (excludeSchedId && s.id === excludeSchedId) return;
+        if (String(s.status || '').toUpperCase() === 'CANCELLED') return;
+        const comp = state.companies.find(c => c.id === s.companyId);
+        const label = `${comp ? comp.name : 'Empresa'} · ${s.address || 'Sin dirección'} (${s.shift || 'DAY'})`;
+        (s.assignedWorkers || []).forEach(a => {
+          if (!a || !a.workerId) return;
+          if (!busy[a.workerId]) busy[a.workerId] = [];
+          if (!busy[a.workerId].includes(label)) busy[a.workerId].push(label);
+        });
+      });
+      return busy;
+    }
+
+    function getModalWorkerBusyMap() {
+      const dateStr = document.getElementById('sched-date')?.value || schedSelectedDateStr;
+      const currentId = document.getElementById('sched-id')?.value || '';
+      return getWorkerBusyMapForDate(dateStr, currentId);
+    }
+
     function refreshSchedWorkersChecklist() {
       const checklistEl = document.getElementById('sched-workers-checklist');
       if (!checklistEl) return;
       const estHrs = Math.max(0, Number(document.getElementById('sched-total-hours')?.value) || 8);
+      const busyMap = getModalWorkerBusyMap();
+
+      // Selector "+ Añadir Otra Vez": marca los no disponibles pero se pueden elegir
+      const addWrkSel = document.getElementById('sched-add-worker-select');
+      if (addWrkSel) {
+        const prevVal = addWrkSel.value;
+        addWrkSel.innerHTML = state.workers.map(w => {
+          const isBusy = Boolean(busyMap[w.id]);
+          return `<option value="${w.id}">${isBusy ? '⚠ ' : ''}${escapeHtml(w.name)}${isBusy ? ' — No disponible (ya en otro trabajo)' : ''}</option>`;
+        }).join('');
+        if (prevVal && state.workers.some(w => w.id === prevVal)) addWrkSel.value = prevVal;
+      }
 
       checklistEl.innerHTML = state.workers.map(w => {
         const checked = modalScheduleSlots.some(s => s.workerId === w.id);
+        const busyList = busyMap[w.id] || [];
+        const isBusy = busyList.length > 0;
         return `
-          <label class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-nr-card border border-nr-border text-xs cursor-pointer hover:border-nr-blueBright">
+          <label class="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 px-2.5 py-1.5 rounded-lg ${isBusy ? 'bg-amber-500/10 border border-amber-500/50' : 'bg-nr-card border border-nr-border'} text-xs cursor-pointer hover:border-nr-blueBright">
             <span class="flex items-center gap-2 truncate">
               <input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleWorkerInScheduleChecklist('${w.id}', this.checked, ${estHrs})" class="accent-nr-blue" />
               <span class="text-white font-medium truncate">${escapeHtml(w.name)}</span>
             </span>
+            ${isBusy ? `<span class="text-[10px] font-extrabold text-amber-300 shrink-0">⚠ No disponible</span>
+            <span class="w-full text-[10px] text-amber-200/90 pl-6">Ya está en: ${escapeHtml(busyList.join(' | '))}</span>` : ''}
           </label>
         `;
       }).join('');
 
+      renderScheduleAssignedSlotsList();
       updateScheduleSlotsCounter();
     }
 
@@ -3038,9 +3086,11 @@
         return;
       }
 
+      const busyMapForSlots = getModalWorkerBusyMap();
       listEl.innerHTML = modalScheduleSlots.map((slot, idx) => {
         const wrk = state.workers.find(w => w.id === slot.workerId);
         const name = slot.workerName || (wrk ? wrk.name : 'Trabajador');
+        const slotBusy = slot.workerId ? (busyMapForSlots[slot.workerId] || []) : [];
         const sameCount = modalScheduleSlots.filter(s => s.workerId === slot.workerId).length;
         const occ = modalScheduleSlots.slice(0, idx + 1).filter(s => s.workerId === slot.workerId).length;
 
@@ -3049,6 +3099,7 @@
             <div class="flex items-center gap-2">
               <span class="font-bold text-white">${escapeHtml(name)}</span>
               ${sameCount > 1 ? `<span class="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 text-[10px] font-extrabold">#${occ}</span>` : ''}
+              ${slotBusy.length > 0 ? `<span class="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-extrabold" title="${escapeHtml(slotBusy.join(' | '))}">⚠ No disponible: ya en ${escapeHtml(slotBusy[0])}${slotBusy.length > 1 ? ` +${slotBusy.length - 1}` : ''}</span>` : ''}
             </div>
             <div class="flex items-center gap-2">
               <label class="flex items-center gap-1 text-[11px] text-slate-300 cursor-pointer">
@@ -3112,16 +3163,148 @@
       };
     }
 
+    // ---------- CONTINÚA MAÑANA ----------
+    function isContinuesTomorrowStatus(st) {
+      return String(st || '').trim().toUpperCase() === 'CONTINUES TOMORROW';
+    }
+
+    function getNextDayStr(dateStr) {
+      const d = parseISODate(dateStr);
+      d.setDate(d.getDate() + 1);
+      return formatDateISO(d);
+    }
+
+    // Busca un trabajo equivalente (misma empresa, dirección y turno) en el día siguiente
+    function findNextDayEquivalentSchedule(parent) {
+      const nextDate = getNextDayStr(parent.date);
+      const normAddr = (a) => String(a || '').trim().toLowerCase();
+      return (state.schedules || []).find(s =>
+        s.id !== parent.id && s.date === nextDate && s.companyId === parent.companyId &&
+        (s.shift || 'DAY') === (parent.shift || 'DAY') && normAddr(s.address) === normAddr(parent.address) &&
+        String(s.status || '').toUpperCase() !== 'CANCELLED'
+      ) || null;
+    }
+
+    // Info para mostrar en la tarjeta: ¿a qué día continúa y ya existe?
+    function getContinuationInfo(s) {
+      if (!isContinuesTomorrowStatus(s.status)) return null;
+      const linked = s.continuationId ? (state.schedules || []).find(x => x.id === s.continuationId) : null;
+      if (linked) return { date: linked.date, exists: true };
+      const eq = findNextDayEquivalentSchedule(s);
+      if (eq) return { date: eq.date, exists: true };
+      return { date: getNextDayStr(s.date), exists: false };
+    }
+
+    // Si el estado es "CONTINUES TOMORROW", crea (o actualiza) el mismo trabajo al día siguiente.
+    // Devuelve { action, date } para que quien lo llame muestre un mensaje claro.
+    function syncScheduleContinuation(parentId) {
+      if (!Array.isArray(state.schedules)) return { action: 'none' };
+      const parent = state.schedules.find(s => s.id === parentId);
+      if (!parent) return { action: 'none' };
+      const child = parent.continuationId ? state.schedules.find(s => s.id === parent.continuationId) : null;
+
+      if (isContinuesTomorrowStatus(parent.status)) {
+        const nextDate = getNextDayStr(parent.date);
+        const copyWorkers = () => (parent.assignedWorkers || []).map((aw, i) => ({
+          ...aw,
+          entryId: `slot_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`
+        }));
+
+        if (child) {
+          // Solo se actualiza si nadie lo editó manualmente ni se pasó a nómina
+          if (child.autoContinued && !child.transferredJobId) {
+            child.date = nextDate;
+            child.companyId = parent.companyId;
+            child.address = parent.address;
+            child.shift = parent.shift;
+            child.startTime = parent.startTime;
+            child.endTime = parent.endTime;
+            child.totalHours = parent.totalHours;
+            child.notes = parent.notes;
+            child.assignedWorkers = copyWorkers();
+            child.workerIds = child.assignedWorkers.map(a => a.workerId).filter(Boolean);
+            return { action: 'updated', date: nextDate };
+          }
+          return { action: 'exists', date: child.date };
+        }
+
+        const duplicate = findNextDayEquivalentSchedule(parent);
+        if (duplicate) {
+          parent.continuationId = duplicate.id;
+          return { action: 'exists', date: duplicate.date };
+        }
+
+        const newChild = {
+          id: `sched_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          date: nextDate,
+          companyId: parent.companyId,
+          address: parent.address,
+          shift: parent.shift || 'DAY',
+          status: 'IN PROGRESS',
+          startTime: parent.startTime,
+          endTime: parent.endTime,
+          totalHours: parent.totalHours,
+          assignedWorkers: copyWorkers(),
+          notes: parent.notes || '',
+          transferredJobId: null,
+          continuedFromId: parent.id,
+          autoContinued: true
+        };
+        newChild.workerIds = newChild.assignedWorkers.map(a => a.workerId).filter(Boolean);
+        state.schedules.push(newChild);
+        parent.continuationId = newChild.id;
+        return { action: 'created', date: nextDate };
+      }
+
+      if (child) {
+        // El estado dejó de ser "continúa": se quita la copia automática solo si nadie la tocó
+        let removedDate = null;
+        if (child.autoContinued && !child.transferredJobId) {
+          removedDate = child.date;
+          state.schedules = state.schedules.filter(s => s.id !== child.id);
+        }
+        delete parent.continuationId;
+        if (removedDate) return { action: 'removed', date: removedDate };
+      }
+      return { action: 'none' };
+    }
+
+    function describeContinuationResult(res) {
+      if (!res) return '';
+      if (res.action === 'created') return `➡️ Continúa mañana: trabajo creado el ${res.date}`;
+      if (res.action === 'updated') return `➡️ Continuación del ${res.date} actualizada`;
+      if (res.action === 'exists') return `➡️ Ya existe este trabajo el ${res.date}`;
+      if (res.action === 'removed') return `↩️ Se quitó la continuación del ${res.date}`;
+      return '';
+    }
+
+    // Botón rápido en la tarjeta: marca "Continúa mañana" sin abrir el formulario
+    function markScheduleContinuesTomorrow(schedId) {
+      const s = (state.schedules || []).find(x => x.id === schedId);
+      if (!s) return;
+      s.status = 'CONTINUES TOMORROW';
+      const res = syncScheduleContinuation(s.id);
+      saveState();
+      renderSchedulesView();
+      showToast(describeContinuationResult(res) || '➡️ Marcado como continúa mañana');
+    }
+
     function saveSchedule(event) {
       event.preventDefault();
       const data = collectScheduleFormData();
       const existingIdx = (state.schedules || []).findIndex(s => s.id === data.id);
       if (existingIdx >= 0) {
-        data.transferredJobId = state.schedules[existingIdx].transferredJobId || null;
+        const prevSched = state.schedules[existingIdx];
+        data.transferredJobId = prevSched.transferredJobId || null;
+        // Conserva los vínculos de continuación; al editar manualmente deja de ser "automático"
+        if (prevSched.continuationId) data.continuationId = prevSched.continuationId;
+        if (prevSched.continuedFromId) data.continuedFromId = prevSched.continuedFromId;
+        data.autoContinued = false;
         state.schedules[existingIdx] = data;
       } else {
         state.schedules.push(data);
       }
+      const contResult = syncScheduleContinuation(data.id);
       schedSelectedDateStr = data.date;
       const dt = parseISODate(data.date);
       schedCalendarYear = dt.getFullYear();
@@ -3130,7 +3313,8 @@
       saveState();
       closeScheduleModal();
       renderSchedulesView();
-      showToast('✅ Horario guardado');
+      const contMsg = describeContinuationResult(contResult);
+      showToast(contMsg ? `✅ Horario guardado · ${contMsg}` : '✅ Horario guardado');
     }
 
     function confirmDeleteSchedule(schedId) {
@@ -3232,10 +3416,15 @@
       const data = collectScheduleFormData();
       const existingIdx = (state.schedules || []).findIndex(s => s.id === data.id);
       if (existingIdx >= 0) {
+        const prevSched = state.schedules[existingIdx];
+        if (prevSched.continuationId) data.continuationId = prevSched.continuationId;
+        if (prevSched.continuedFromId) data.continuedFromId = prevSched.continuedFromId;
+        data.autoContinued = false;
         state.schedules[existingIdx] = data;
       } else {
         state.schedules.push(data);
       }
+      const contResultTransfer = syncScheduleContinuation(data.id);
       const newJob = buildJobFromSchedule(data);
       state.jobs.push(newJob);
       data.transferredJobId = newJob.id;
@@ -3249,7 +3438,8 @@
       saveState();
       closeScheduleModal();
       refreshAllViews();
-      showToast('⚡ Horario guardado y transferido a Nómina');
+      const contMsgTransfer = describeContinuationResult(contResultTransfer);
+      showToast(contMsgTransfer ? `⚡ Guardado y transferido a Nómina · ${contMsgTransfer}` : '⚡ Horario guardado y transferido a Nómina');
     }
 
     function transferAllDaySchedulesToJobs() {
@@ -3986,8 +4176,61 @@
       if (typeof cb === 'function') cb();
     });
 
+    // =========================================================
+    // RECORDAR EL ÚLTIMO DÍA VISTO (solo en este dispositivo, no toca Firebase ni los datos)
+    // =========================================================
+    const LAST_VIEW_STORAGE_KEY = 'neo_restore_last_view_v1';
+    // true  = al abrir vuelve al último día que dejaste (si no hay, usa el día actual)
+    // false = siempre abre en el día actual
+    const OPEN_ON_LAST_DAY = true;
+    let lastViewRestored = false;
+
+    function isValidISODateStr(v) {
+      return typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && !isNaN(parseISODate(v).getTime());
+    }
+
+    function persistLastViewedDays() {
+      if (!lastViewRestored) return;
+      try {
+        localStorage.setItem(LAST_VIEW_STORAGE_KEY, JSON.stringify({
+          sched: schedSelectedDateStr,
+          payroll: selectedDateStr,
+          savedAt: new Date().toISOString()
+        }));
+      } catch (e) { /* almacenamiento no disponible: se ignora */ }
+    }
+
+    function restoreLastViewedDays() {
+      const todayStr = formatDateISO(new Date());
+      let saved = {};
+      if (OPEN_ON_LAST_DAY) {
+        try { saved = JSON.parse(localStorage.getItem(LAST_VIEW_STORAGE_KEY) || '{}') || {}; } catch (e) { saved = {}; }
+      }
+      const payrollDay = isValidISODateStr(saved.payroll) ? saved.payroll : todayStr;
+      const schedDay = isValidISODateStr(saved.sched) ? saved.sched : todayStr;
+
+      selectedDateStr = payrollDay;
+      const pd = parseISODate(payrollDay);
+      currentYear = pd.getFullYear();
+      currentMonth = pd.getMonth();
+
+      schedSelectedDateStr = schedDay;
+      const sd = parseISODate(schedDay);
+      schedCalendarYear = sd.getFullYear();
+      schedCalendarMonth = sd.getMonth();
+
+      lastViewRestored = true;
+    }
+
+    window.addEventListener('pagehide', persistLastViewedDays);
+    window.addEventListener('beforeunload', persistLastViewedDays);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') persistLastViewedDays();
+    });
+
     window.addEventListener('DOMContentLoaded', () => {
       loadState();
+      restoreLastViewedDays();
       resetCompanyForm();
       updateLockUI();
       performSwitchTab('schedules');
