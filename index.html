@@ -177,4 +177,60 @@ document.onsubmit=e=>{e.preventDefault();const F=e.target,d=F.dataset,o=Object.f
  for(let x=new Date(2026,0,1);x<=end;x.setMonth(x.getMonth()+1)){const p=iso(x).slice(0,7);Q.push(col.where('d','>=',p+'-01').where('d','<=',p+'-31'))}
  const parts=[];Q.forEach((q,i)=>q.onSnapshot(s=>{parts[i]=Object.fromEntries(s.docs.map(k=>[k.id,k.data()]));if(Object.keys(parts).length<Q.length)return;D=Object.assign({},...parts);ready=true;$('#st').textContent='';draw()},()=>$('#st').textContent='No se pudieron leer tus datos.'));return}}
  D=JSON.parse(localStorage.getItem('nom'))||{};$('#st').textContent='Los datos se guardan solo en este navegador.'}catch(e){$('#st').textContent='Guardado no disponible en este navegador.'}ready=true;draw()})();
-</script></body></html>
+</script><script type="module">
+/* ===== Conexión con Firebase (solo líneas añadidas) ===== */
+import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js";
+import { getDatabase, ref, set, remove, onValue } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-database.js";
+
+window.fbInicio = true;
+const app = initializeApp({
+  apiKey: "AIzaSyC2yXP5SoM4dI1u6HWvJANiPbZciwu4DRg",
+  authDomain: "neoneo-a3ae5.firebaseapp.com",
+  databaseURL: "https://neoneo-a3ae5-default-rtdb.firebaseio.com",
+  projectId: "neoneo-a3ae5",
+  storageBucket: "neoneo-a3ae5.firebasestorage.app",
+  messagingSenderId: "564401779217",
+  appId: "1:564401779217:web:b83f1d3ee1e1c9858837b0"
+});
+
+// la clave viene en el enlace (después de #) y se recuerda en este equipo
+let clave = location.hash.slice(1);
+try { if (clave) localStorage.setItem('clave', clave); else clave = localStorage.getItem('clave') || ''; } catch {}
+const aviso = t => document.querySelector('#st').textContent = t;
+
+if (!/^[a-z0-9]{20,}$/.test(clave)) aviso('Sin conexión: abre la aplicación con tu enlace secreto. Lo que guardes queda solo en este equipo.');
+else {
+  const db = getDatabase(app), base = 'nomina/' + clave;
+  let primera = true;
+  ready = false;               // nada se guarda hasta leer la base
+  aviso('Conectando con Firebase…');
+  col = { doc: id => ({
+    set: v => set(ref(db, base + '/' + id), JSON.parse(JSON.stringify(v))),
+    delete: () => remove(ref(db, base + '/' + id))
+  }) };
+  onValue(ref(db, base), async snap => {
+    const v = snap.val();
+    if (primera) {
+      primera = false;
+      // si Firebase está vacío, sube lo que ya había en este equipo (no borra nada)
+      let local = null;
+      try { local = JSON.parse(localStorage.getItem('nom')); } catch {}
+      if (!v && local && Object.keys(local).length) {
+        D = local;
+        try { for (const [id, x] of Object.entries(local)) await write(id, x); }
+        catch { aviso('No se pudieron subir todos los datos. Revisa las reglas de Firebase.'); return; }
+        ready = true; aviso('Datos subidos a Firebase.'); draw(); return;
+      }
+    }
+    D = v || {};
+    // Firebase no guarda listas vacías
+    for (const x of Object.values(D)) if (x.t == 'j') x.w = Object.values(x.w || {});
+    ready = true; aviso(v ? '' : 'La base está vacía. Toca ♻️ y carga tu respaldo.'); draw();
+  }, () => aviso('Sin permiso. Revisa las reglas de Firebase y el enlace.'));
+}
+</script>
+<script>
+/* aviso si Firebase no arranca (versión online 2) */
+window.addEventListener('load',()=>setTimeout(()=>{if(!window.fbInicio)document.querySelector('#st').textContent='Versión online 2: NO cargó Firebase. Dirección actual: '+location.protocol+'//'+location.host+'. Ábrela desde tu sitio https en Chrome o Safari.'},8000));
+</script>
+</body></html>
